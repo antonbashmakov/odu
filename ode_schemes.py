@@ -8,7 +8,7 @@
 
 import argparse
 import timeit
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from abc import ABC, abstractmethod
 from typing import Callable
 from unicodedata import name
@@ -40,6 +40,7 @@ class Problem:
     def exact(self, x: np.ndarray) -> np.ndarray:
         """Аналитическое решение."""
         a, b, y0, v0 = self.a, self.b, self.y0, self.v0
+
         t = x - self.x0
         if self.has_damping:
             return y0 + (v0 - b / a) / a * (1 - np.exp(-a * t)) + b / a * t
@@ -49,7 +50,7 @@ class Problem:
         """y''(x0) = b - a*y'(x0), выражено из самого ОДУ."""
         return self.b - self.a * self.v0
     def a_at_start(self, h: float) -> float:
-        """Первы расчет a"""
+        """Первый расчет a"""
         return (self.b ** 2 * h ** 2) / 2
 
 @dataclass(frozen=True)
@@ -147,6 +148,27 @@ Scheme = Callable[[Problem, np.ndarray], np.ndarray]
 # Анализ
 # ==========================================
 
+def pow10(x: float, digits: int = 3) -> str:
+    """Число в степенной записи: 8.882e-16 -> '8.882·10^-16'."""
+    if x == 0:
+        return "0"
+    mantissa, exp = f"{x:.{digits}e}".split("e")
+    return f"{mantissa}·10^{int(exp)}"
+
+
+def pow10_latex(x: float, digits: int = 3) -> str:
+    """То же в LaTeX: 8.882e-16 -> '$8.882 \\cdot 10^{-16}$'."""
+    if x == 0:
+        return "$0$"
+    mantissa, exp = f"{x:.{digits}e}".split("e")
+    return rf"${mantissa} \cdot 10^{{{int(exp)}}}$"
+
+
+def _md(text: str) -> str:
+    """Экранирует символы, которые Markdown понял бы как разметку (* — курсив, | — граница ячейки)."""
+    return text.replace("*", r"\*").replace("|", r"\|")
+
+
 def max_error(y: np.ndarray, y_exact: np.ndarray) -> float:
     return float(np.max(np.abs(y - y_exact)))
 
@@ -155,6 +177,12 @@ def solve_all(problem: Problem, schemes: list[Scheme], h: float) -> tuple[np.nda
     """Возвращает сетку x, точное решение и для каждой схемы кортеж (имя, y)."""
     x = make_grid(problem, h)
     return x, problem.exact(x), [(s.name(), s.solve(x)) for s in schemes]
+
+def solve_all_schemes(problem: Problem, schemes: list[Scheme], h: float) -> tuple[np.ndarray, list[tuple[str, np.ndarray]]]:
+    """Возвращает сетку x и для каждой схемы кортеж (имя, y). Точное решение не нужно —
+    подходит для нелинейного уравнения."""
+    x = make_grid(problem, h)
+    return x, [(s.name(), s.solve(x)) for s in schemes]
 
 
 def run_time(scheme: Scheme, x: np.ndarray, number: int = 10, repeat: int = 5) -> float:
@@ -177,14 +205,123 @@ def convergence(problem: Problem, schemes: list[Scheme], steps: list[float]) -> 
             errors[name].append(max_error(y, y_exact))
     return errors
 
+# ------------------------------------------
+# Правило Рунге: сравнение решений на вложенных сетках.
+# Нужно там, где точного решения нет (нелинейное y'' + A*|y'|*y' = b).
+# Для схемы порядка p:  y_{h/r} - y  ≈  (y_{h/r} - y_h) / (r^p - 1).
+# ------------------------------------------
+
+def _refinement_ratio(h_coarse: float, h_fine: float) -> int:
+    """Во сколько раз измельчён шаг; сетки должны быть вложенными (целое отношение)."""
+    r = round(h_coarse / h_fine)
+    if r < 2 or abs(h_coarse / h_fine - r) > 1e-9:
+        raise ValueError(f"Шаги {h_coarse} и {h_fine} не дают вложенных сеток: отношение должно быть целым ≥ 2")
+    return r
+
+
+@dataclass(frozen=True)
+class RungePair:
+    """Сравнение решений одной схемы на шагах h и h/r."""
+    h: float               # крупный шаг
+    r: int                 # во сколько раз мельче второй шаг
+    x: np.ndarray          # общие узлы (узлы крупной сетки)
+    diff: np.ndarray       # y_{h/r}(x_i) - y_h(x_i) на общих узлах
+
+    @property
+    def h_fine(self) -> float:
+        return self.h / self.r
+
+    @property
+    def max_diff(self) -> float:
+        """Δ = max_i |y_{h/r}(x_i) - y_h(x_i)|."""
+        return float(np.max(np.abs(self.diff)))
+
+    def runge_error(self, p: float) -> float:
+        """Оценка по Рунге погрешности решения на мелкой сетке h/r для схемы порядка p."""
+        return self.max_diff / (self.r**p - 1)
+
+
+def runge_pairs(problem: Problem, schemes: list[Scheme], steps: list[float]) -> dict[str, list[RungePair]]:
+    """Для каждой схемы — сравнения решений на соседних шагах steps[k] и steps[k+1]."""
+    solutions = [solve_all_schemes(problem, schemes, h) for h in steps]
+    pairs: dict[str, list[RungePair]] = {s.name(): [] for s in schemes}
+    for (h, (x, coarse)), (h_fine, (_, fine)) in zip(zip(steps, solutions), zip(steps[1:], solutions[1:])):
+        r = _refinement_ratio(h, h_fine)
+        for (name, y), (_, y_fine) in zip(coarse, fine):
+            pairs[name].append(RungePair(h=h, r=r, x=x, diff=y_fine[::r] - y))
+    return pairs
+
+
+def observed_orders(pairs: list[RungePair]) -> list[float]:
+    """Наблюдаемый порядок p_k = log_r(Δ_k / Δ_{k+1}) по трём соседним сеткам."""
+    return [
+        float(np.log(prev.max_diff / cur.max_diff) / np.log(prev.r))
+        for prev, cur in zip(pairs, pairs[1:])
+    ]
+
+
+_PROBLEM_LATEX = {"a": "a", "b": "b", "y0": "y_0", "v0": "v_0", "x0": "x_0", "x_end": r"x_{\text{end}}", "A": "A"}
+
+
+def problem_markdown(problem: Problem) -> str:
+    """Строка с константами задачи в LaTeX: 'Параметры задачи: $a = 2$, $b = 1$, ...'."""
+    return "Параметры задачи: " + ", ".join(
+        f"${_PROBLEM_LATEX.get(f.name, f.name)} = {getattr(problem, f.name):g}$" for f in fields(problem)
+    )
+
+
+def runge_markdown(problem: Problem, schemes: list[Scheme], steps: list[float], p: float = 1) -> str:
+    """Таблица оценки погрешности по Рунге в Markdown с формулами LaTeX, для display(Markdown(...)).
+
+    Строка k: расхождение Δ между шагами h_k и h_{k+1}, наблюдаемый порядок
+    (по шагам h_{k-1}, h_k, h_{k+1}) и оценка погрешности решения с шагом h_{k+1}."""
+    all_pairs = runge_pairs(problem, schemes, steps)
+    header = "| $h$ | $h/r$ | " + " | ".join(
+        # \lvert/\rvert вместо |, иначе Markdown порежет ячейку
+        rf"{_md(name)}: $\Delta = \max_i \lvert y_{{h/r}} - y_h \rvert$ | $p_{{\text{{набл}}}}$ | $\varepsilon_{{h/r}} \approx \Delta / (r^{{{p:g}}} - 1)$"
+        for name in all_pairs
+    ) + " |"
+    lines = [problem_markdown(problem), "", header, "|---:|---:|" + "---:|---:|---:|" * len(all_pairs)]
+    orders = {name: [None, *observed_orders(pairs)] for name, pairs in all_pairs.items()}
+    for k in range(len(steps) - 1):
+        cells = []
+        for name, pairs in all_pairs.items():
+            pair, order = pairs[k], orders[name][k]
+            cells.append(
+                f"{pow10_latex(pair.max_diff)} | {'—' if order is None else f'{order:.3f}'} | {pow10_latex(pair.runge_error(p))}"
+            )
+        lines.append(f"| {steps[k]:g} | {steps[k + 1]:g} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
 
 def convergence_table(problem: Problem, schemes: list[Scheme], steps: list[float]) -> None:
     """Печатает ошибку и время расчёта каждой схемы при уменьшении шага."""
     errors = convergence(problem, schemes, steps)
     times = [time_all(problem, schemes, h) for h in steps]
-    print(f"{'h':>10}" + "".join(f"{name + ': ошибка':>34}{'время, мс':>12}" for name in errors))
+    print(f"{'h':>10}" + "".join(f"{name + ': ошибка':>54}{'время, мс':>12}" for name in errors))
     for k, h in enumerate(steps):
-        print(f"{h:>10g}" + "".join(f"{errors[name][k]:>34.3e}{times[k][name] * 1e3:>12.4f}" for name in errors))
+        print(f"{h:>10g}" + "".join(f"{pow10(errors[name][k]):>54}{times[k][name] * 1e3:>12.4f}" for name in errors))
+
+
+def results_markdown(y_exact: np.ndarray, solutions: list[tuple[str, np.ndarray]], times: dict[str, float]) -> str:
+    """Ошибка и время каждой схемы списком Markdown с формулами LaTeX, для display(Markdown(...))."""
+    return "\n".join(
+        f"- {_md(name)}: ошибка {pow10_latex(max_error(y, y_exact))}, время {times[name] * 1e3:.4f} мс"
+        for name, y in solutions
+    )
+
+
+def convergence_markdown(problem: Problem, schemes: list[Scheme], steps: list[float]) -> str:
+    """Таблица сходимости в Markdown с формулами LaTeX, для display(Markdown(...))."""
+    errors = convergence(problem, schemes, steps)
+    times = [time_all(problem, schemes, h) for h in steps]
+    lines = [
+        "| $h$ | " + " | ".join(f"{_md(name)}: ошибка | время, мс" for name in errors) + " |",
+        "|---:|" + "---:|---:|" * len(errors),
+    ]
+    for k, h in enumerate(steps):
+        lines.append(f"| {h:g} | " + " | ".join(f"{pow10_latex(errors[name][k])} | {times[k][name] * 1e3:.4f}" for name in errors) + " |")
+    return "\n".join(lines)
 
 
 # ==========================================
@@ -241,6 +378,34 @@ def plot_convergence(problem: Problem, schemes: list[Scheme], steps: list[float]
     return ax
 
 
+def plot_runge_differences(pairs: list[RungePair], ax=None):
+    """Расхождение |y_{h/r} - y_h| вдоль сетки для каждой пары соседних шагов одной схемы."""
+    ax = _get_ax(ax)
+    for pair in pairs:
+        # узел x0 пропускаем: там оба решения равны y0, и ноль только растягивает ось
+        ax.semilogy(pair.x[1:], np.abs(pair.diff[1:]) + EPS, "o-", markersize=3,
+                    label=rf"$h={pair.h:g}$ и $h/{pair.r}={pair.h_fine:g}$")
+    ax.set_xlabel("x")
+    ax.set_ylabel(r"$|y_{h/r}(x_i) - y_h(x_i)|$")
+    ax.set_title("Расхождение решений на соседних сетках")
+    ax.grid(True, which="both", alpha=0.4)
+    ax.legend()
+    return ax
+
+
+def plot_runge_convergence(all_pairs: dict[str, list[RungePair]], ax=None):
+    """Зависимость max-расхождения Δ от крупного шага h в log-log масштабе."""
+    ax = _get_ax(ax)
+    for name, pairs in all_pairs.items():
+        ax.loglog([pr.h for pr in pairs], [pr.max_diff for pr in pairs], "o-", label=name)
+    ax.set_xlabel("h")
+    ax.set_ylabel(r"$\Delta = \max_i |y_{h/r}(x_i) - y_h(x_i)|$")
+    ax.set_title("Сходимость по Рунге")
+    ax.grid(True, which="both", alpha=0.4)
+    ax.legend()
+    return ax
+
+
 # ==========================================
 # Точка входа
 # ==========================================
@@ -273,7 +438,7 @@ def main(argv: list[str] | None = None) -> None:
 
     print(f"Шаг h = {h}")
     for name, y in solutions:
-        print(f"{name}: максимальная ошибка {max_error(y, y_exact):.3e}, время {times[name] * 1e3:.4f} мс")
+        print(f"{name}: максимальная ошибка {pow10(max_error(y, y_exact))}, время {times[name] * 1e3:.4f} мс")
     print()
     convergence_table(problem, SCHEMES, [0.2, 0.1, 0.05, 0.025])
 
